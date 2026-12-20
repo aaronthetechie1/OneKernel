@@ -116,7 +116,9 @@ root_schedtune = {
 	.boost	= 0,
 	.prefer_idle = 0,
 	.prefer_perf = 0,
+	.util_est_en = 1,
 	.band = 0,
+	.ontime_en = 1,
 };
 
 /* Array of configured boostgroups */
