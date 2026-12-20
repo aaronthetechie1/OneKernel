@@ -765,6 +765,331 @@ static void set_load_weight(struct task_struct *p)
 	load->inv_weight = sched_prio_to_wmult[prio];
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+/*
+ * Serializes updates of utilization clamp values:
+ * - User-space sysctl updates
+ * - User-space cgroup updates
+ */
+static DEFINE_MUTEX(uclamp_mutex);
+
+/*
+ * Maximum utilization clamp value allowed for any task/group.
+ * Configured via /proc/sys/kernel/sched_util_clamp_{min,max}.
+ */
+unsigned int sysctl_sched_uclamp_util_min = SCHED_CAPACITY_SCALE;
+unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
+unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE;
+
+DEFINE_STATIC_KEY_FALSE(sched_uclamp_used);
+
+/* All clamps are required to be less or equal than these values */
+static struct uclamp_se uclamp_default[UCLAMP_CNT];
+
+static inline unsigned int uclamp_bucket_id(unsigned int clamp_value)
+{
+	return min_t(unsigned int, clamp_value / UCLAMP_BUCKET_DELTA,
+		     UCLAMP_BUCKETS - 1);
+}
+
+static inline unsigned int uclamp_none(enum uclamp_id clamp_id)
+{
+	if (clamp_id == UCLAMP_MIN)
+		return 0;
+	return SCHED_CAPACITY_SCALE;
+}
+
+static inline void uclamp_se_set(struct uclamp_se *uc_se,
+				 unsigned int value, bool user_defined)
+{
+	uc_se->value = value;
+	uc_se->bucket_id = uclamp_bucket_id(value);
+	uc_se->user_defined = user_defined;
+}
+
+static inline unsigned int
+uclamp_idle_value(struct rq *rq, enum uclamp_id clamp_id,
+		  unsigned int clamp_value)
+{
+	if (clamp_id == UCLAMP_MAX)
+		return clamp_value;
+	return 0;
+}
+
+static inline void uclamp_idle_reset(struct rq *rq, enum uclamp_id clamp_id,
+				     unsigned int clamp_value)
+{
+	if (rq->nr_running)
+		return;
+	WRITE_ONCE(rq->uclamp[clamp_id].value,
+		   uclamp_idle_value(rq, clamp_id, clamp_value));
+}
+
+static inline unsigned int uclamp_rq_max_value(struct rq *rq,
+					       enum uclamp_id clamp_id,
+					       unsigned int clamp_value)
+{
+	struct uclamp_bucket *bucket = rq->uclamp[clamp_id].bucket;
+	int bucket_id = UCLAMP_BUCKETS - 1;
+
+	for (; bucket_id >= 0; bucket_id--) {
+		if (!bucket[bucket_id].tasks)
+			continue;
+		return bucket[bucket_id].value;
+	}
+
+	return uclamp_idle_value(rq, clamp_id, clamp_value);
+}
+
+static inline struct uclamp_se
+uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
+{
+	struct uclamp_se uc_req = p->uclamp_req[clamp_id];
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	unsigned int tg_min, tg_max, value;
+
+	if (p->sched_class == &fair_sched_class) {
+		struct task_group *tg = task_group(p);
+
+		if (clamp_id == UCLAMP_MIN) {
+			tg_min = tg->uclamp[UCLAMP_MIN].value;
+			tg_max = tg->uclamp[UCLAMP_MAX].value;
+			value = clamp_t(unsigned int, uc_req.value, tg_min, tg_max);
+			if (uc_req.value != value)
+				uclamp_se_set(&uc_req, value, false);
+		} else {
+			tg_max = tg->uclamp[UCLAMP_MAX].value;
+			value = min_t(unsigned int, uc_req.value, tg_max);
+			if (uc_req.value != value)
+				uclamp_se_set(&uc_req, value, false);
+		}
+	}
+#endif
+	return uc_req;
+}
+
+static inline struct uclamp_se
+uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
+{
+	struct uclamp_se uc_req = uclamp_tg_restrict(p, clamp_id);
+	struct uclamp_se uc_max = uclamp_default[clamp_id];
+
+	if (likely(uc_req.value <= uc_max.value))
+		return uc_req;
+
+	return uc_max;
+}
+
+unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id)
+{
+	struct uclamp_se uc_eff;
+
+	if (!uclamp_is_used())
+		return uclamp_none(clamp_id);
+
+	uc_eff = uclamp_eff_get(p, clamp_id);
+	return uc_eff.value;
+}
+
+static inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
+				    enum uclamp_id clamp_id)
+{
+	struct uclamp_rq *uc_rq = &rq->uclamp[clamp_id];
+	struct uclamp_se *uc_se = &p->uclamp[clamp_id];
+	struct uclamp_bucket *bucket;
+
+	lockdep_assert_held(&rq->lock);
+
+	*uc_se = uclamp_eff_get(p, clamp_id);
+	bucket = &uc_rq->bucket[uc_se->bucket_id];
+	bucket->tasks++;
+	uc_se->active = 1;
+
+	if (!uc_se->value)
+		return;
+
+	if (bucket->tasks == 1 || uc_se->value > bucket->value)
+		bucket->value = uc_se->value;
+
+	if (uc_se->value > uc_rq->value)
+		WRITE_ONCE(uc_rq->value, uc_se->value);
+}
+
+static inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
+				    enum uclamp_id clamp_id)
+{
+	struct uclamp_rq *uc_rq = &rq->uclamp[clamp_id];
+	struct uclamp_se *uc_se = &p->uclamp[clamp_id];
+	struct uclamp_bucket *bucket;
+	unsigned int bkt_clamp;
+	unsigned int rq_clamp;
+
+	lockdep_assert_held(&rq->lock);
+
+	if (unlikely(!uc_se->active))
+		return;
+
+	bucket = &uc_rq->bucket[uc_se->bucket_id];
+	SCHED_WARN_ON(!bucket->tasks);
+	if (likely(bucket->tasks))
+		bucket->tasks--;
+	uc_se->active = 0;
+
+	bkt_clamp = bucket->value;
+	rq_clamp = READ_ONCE(uc_rq->value);
+
+	if (!bucket->tasks)
+		bucket->value = 0;
+
+	if (uc_se->value >= rq_clamp || bkt_clamp >= rq_clamp) {
+		rq_clamp = uclamp_rq_max_value(rq, clamp_id, uc_se->value);
+		WRITE_ONCE(uc_rq->value, rq_clamp);
+	}
+}
+
+static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p)
+{
+	enum uclamp_id clamp_id;
+
+	if (!uclamp_is_used())
+		return;
+
+	if (unlikely(p->sched_class != &fair_sched_class &&
+		     p->sched_class != &rt_sched_class))
+		return;
+
+	for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++)
+		uclamp_rq_inc_id(rq, p, clamp_id);
+}
+
+static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p)
+{
+	enum uclamp_id clamp_id;
+
+	if (!uclamp_is_used())
+		return;
+
+	if (unlikely(p->sched_class != &fair_sched_class &&
+		     p->sched_class != &rt_sched_class))
+		return;
+
+	for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++)
+		uclamp_rq_dec_id(rq, p, clamp_id);
+}
+
+unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,
+				  struct task_struct *p)
+{
+	unsigned long min_util;
+	unsigned long max_util;
+
+	if (!uclamp_is_used())
+		return util;
+
+	min_util = READ_ONCE(rq->uclamp[UCLAMP_MIN].value);
+	max_util = READ_ONCE(rq->uclamp[UCLAMP_MAX].value);
+
+	if (p) {
+		min_util = max(min_util, uclamp_eff_value(p, UCLAMP_MIN));
+		max_util = max(max_util, uclamp_eff_value(p, UCLAMP_MAX));
+	}
+
+	if (unlikely(min_util >= max_util))
+		return max_util;
+
+	return clamp(util, min_util, max_util);
+}
+
+static void uclamp_update_active(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+
+	rq = task_rq_lock(p, &rf);
+	if (!task_on_rq_queued(p))
+		goto done;
+
+	uclamp_rq_dec(rq, p);
+	uclamp_rq_inc(rq, p);
+done:
+	task_rq_unlock(rq, p, &rf);
+}
+
+static void uclamp_fork(struct task_struct *p)
+{
+	enum uclamp_id clamp_id;
+
+	for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++) {
+		p->uclamp[clamp_id].active = 0;
+		if (unlikely(p->sched_reset_on_fork))
+			uclamp_se_set(&p->uclamp_req[clamp_id],
+				      uclamp_none(clamp_id), false);
+	}
+}
+
+int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	int old_min = sysctl_sched_uclamp_util_min;
+	int old_max = sysctl_sched_uclamp_util_max;
+	int old_rt = sysctl_sched_uclamp_util_min_rt_default;
+	int result;
+
+	mutex_lock(&uclamp_mutex);
+	result = proc_dointvec(table, write, buffer, lenp, ppos);
+	if (result)
+		goto undo;
+	if (!write)
+		goto done;
+
+	if (sysctl_sched_uclamp_util_min > sysctl_sched_uclamp_util_max ||
+	    sysctl_sched_uclamp_util_max > SCHED_CAPACITY_SCALE ||
+	    sysctl_sched_uclamp_util_min_rt_default > SCHED_CAPACITY_SCALE) {
+		result = -EINVAL;
+		goto undo;
+	}
+
+	uclamp_se_set(&uclamp_default[UCLAMP_MIN],
+		      sysctl_sched_uclamp_util_min, false);
+	uclamp_se_set(&uclamp_default[UCLAMP_MAX],
+		      sysctl_sched_uclamp_util_max, false);
+	static_branch_enable(&sched_uclamp_used);
+	goto done;
+
+undo:
+	sysctl_sched_uclamp_util_min = old_min;
+	sysctl_sched_uclamp_util_max = old_max;
+	sysctl_sched_uclamp_util_min_rt_default = old_rt;
+done:
+	mutex_unlock(&uclamp_mutex);
+	return result;
+}
+
+static void __init init_uclamp(void)
+{
+	enum uclamp_id clamp_id;
+
+	for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++) {
+		uclamp_se_set(&init_task.uclamp_req[clamp_id],
+			      uclamp_none(clamp_id), false);
+		uclamp_se_set(&uclamp_default[clamp_id],
+			      SCHED_CAPACITY_SCALE, false);
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+		uclamp_se_set(&root_task_group.uclamp_req[clamp_id],
+			      uclamp_none(clamp_id), false);
+		uclamp_se_set(&root_task_group.uclamp[clamp_id],
+			      uclamp_none(clamp_id), false);
+#endif
+	}
+}
+#else /* CONFIG_UCLAMP_TASK */
+static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p) {}
+static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p) {}
+static inline void uclamp_fork(struct task_struct *p) {}
+static inline void init_uclamp(void) {}
+#endif /* CONFIG_UCLAMP_TASK */
+
 static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	if (!(flags & ENQUEUE_NOCLOCK))
@@ -775,6 +1100,7 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 		psi_enqueue(p, flags & ENQUEUE_WAKEUP);
 	}
 
+	uclamp_rq_inc(rq, p);
 	update_cpu_active_ratio(rq, p, EMS_PART_ENQUEUE);
 
 	p->sched_class->enqueue_task(rq, p, flags);
@@ -790,6 +1116,7 @@ static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 		psi_dequeue(p, flags & DEQUEUE_SLEEP);
 	}
 
+	uclamp_rq_dec(rq, p);
 	update_cpu_active_ratio(rq, p, EMS_PART_DEQUEUE);
 
 	p->sched_class->dequeue_task(rq, p, flags);
@@ -2277,6 +2604,8 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->rt.time_slice	= sched_rr_timeslice;
 	p->rt.on_rq		= 0;
 	p->rt.on_list		= 0;
+
+	uclamp_fork(p);
 
 #ifdef CONFIG_PREEMPT_NOTIFIERS
 	INIT_HLIST_HEAD(&p->preempt_notifiers);
@@ -4076,6 +4405,74 @@ static void __setscheduler_params(struct task_struct *p,
 	set_load_weight(p);
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+static int uclamp_validate(struct task_struct *p,
+			   const struct sched_attr *attr)
+{
+	unsigned int lower_bound = p->uclamp_req[UCLAMP_MIN].value;
+	unsigned int upper_bound = p->uclamp_req[UCLAMP_MAX].value;
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN)
+		lower_bound = attr->sched_util_min;
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX)
+		upper_bound = attr->sched_util_max;
+
+	if (lower_bound > upper_bound)
+		return -EINVAL;
+	if (lower_bound > SCHED_CAPACITY_SCALE ||
+	    upper_bound > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void __setscheduler_uclamp(struct task_struct *p,
+				  const struct sched_attr *attr)
+{
+	enum uclamp_id clamp_id;
+
+	for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++) {
+		struct uclamp_se *uc_se = &p->uclamp_req[clamp_id];
+		unsigned int value;
+
+		if (uc_se->user_defined)
+			continue;
+
+		if (clamp_id == UCLAMP_MIN && rt_task(p))
+			value = sysctl_sched_uclamp_util_min_rt_default;
+		else
+			value = uclamp_none(clamp_id);
+
+		uclamp_se_set(uc_se, value, false);
+	}
+
+	if (likely(!(attr->sched_flags & SCHED_FLAG_UTIL_CLAMP)))
+		return;
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
+			      attr->sched_util_min, true);
+	}
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MAX],
+			      attr->sched_util_max, true);
+	}
+
+	static_branch_enable(&sched_uclamp_used);
+}
+#else
+static inline int uclamp_validate(struct task_struct *p,
+				  const struct sched_attr *attr)
+{
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static inline void __setscheduler_uclamp(struct task_struct *p,
+					 const struct sched_attr *attr) {}
+#endif
+
 /* Actually do priority change: must hold pi & rq lock. */
 static void __setscheduler(struct rq *rq, struct task_struct *p,
 			   const struct sched_attr *attr, bool keep_boost)
@@ -4142,26 +4539,45 @@ recheck:
 			return -EINVAL;
 	}
 
-	if (attr->sched_flags &
-		~(SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_RECLAIM))
+	if (attr->sched_flags & ~(SCHED_FLAG_ALL))
 		return -EINVAL;
+
+	/*
+	 * Keep the current policy/params if requested via SCHED_FLAG_KEEP_*:
+	 */
+	if (attr->sched_flags & SCHED_FLAG_KEEP_POLICY) {
+		policy = oldpolicy = p->policy;
+	}
+	if (attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) {
+		if (fair_policy(policy))
+			newprio = p->static_prio;
+		else if (rt_policy(policy))
+			newprio = MAX_RT_PRIO - 1 - p->rt_priority;
+	}
 
 	/*
 	 * Valid priorities for SCHED_FIFO and SCHED_RR are
 	 * 1..MAX_USER_RT_PRIO-1, valid priority for SCHED_NORMAL,
 	 * SCHED_BATCH and SCHED_IDLE is 0.
 	 */
-	if ((p->mm && attr->sched_priority > MAX_USER_RT_PRIO-1) ||
-	    (!p->mm && attr->sched_priority > MAX_RT_PRIO-1))
-		return -EINVAL;
-	if ((dl_policy(policy) && !__checkparam_dl(attr)) ||
-	    (rt_policy(policy) != (attr->sched_priority != 0)))
-		return -EINVAL;
+	if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {
+		if ((p->mm && attr->sched_priority > MAX_USER_RT_PRIO-1) ||
+		    (!p->mm && attr->sched_priority > MAX_RT_PRIO-1))
+			return -EINVAL;
+		if ((dl_policy(policy) && !__checkparam_dl(attr)) ||
+		    (rt_policy(policy) != (attr->sched_priority != 0)))
+			return -EINVAL;
+	}
 
 	/*
 	 * Allow unprivileged RT tasks to decrease priority:
 	 */
 	if (user && !capable(CAP_SYS_NICE)) {
+		if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP) {
+			int ret = uclamp_validate(p, attr);
+			if (ret)
+				return ret;
+		}
 		if (fair_policy(policy)) {
 			if (attr->sched_nice < task_nice(p) &&
 			    !can_nice(p, attr->sched_nice))
@@ -4244,6 +4660,8 @@ recheck:
 			goto change;
 		if (dl_policy(policy) && dl_param_changed(p, attr))
 			goto change;
+		if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP)
+			goto change;
 
 		p->sched_reset_on_fork = reset_on_fork;
 		task_rq_unlock(rq, p, &rf);
@@ -4289,6 +4707,12 @@ change:
 		goto recheck;
 	}
 
+	retval = uclamp_validate(p, attr);
+	if (retval) {
+		task_rq_unlock(rq, p, &rf);
+		return retval;
+	}
+
 	/*
 	 * If setscheduling to SCHED_DEADLINE (or changing the parameters
 	 * of a SCHED_DEADLINE task) we need to check if enough bandwidth
@@ -4323,7 +4747,9 @@ change:
 		put_prev_task(rq, p);
 
 	prev_class = p->sched_class;
-	__setscheduler(rq, p, attr, pi);
+	if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS))
+		__setscheduler(rq, p, attr, pi);
+	__setscheduler_uclamp(p, attr);
 
 	if (queued) {
 		/*
@@ -4766,6 +5192,11 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
 		attr.sched_priority = p->rt_priority;
 	else
 		attr.sched_nice = task_nice(p);
+
+#ifdef CONFIG_UCLAMP_TASK
+	attr.sched_util_min = p->uclamp_req[UCLAMP_MIN].value;
+	attr.sched_util_max = p->uclamp_req[UCLAMP_MAX].value;
+#endif
 
 	rcu_read_unlock();
 
@@ -6037,6 +6468,8 @@ void __init sched_init(void)
 	autogroup_init(&init_task);
 #endif /* CONFIG_CGROUP_SCHED */
 
+	init_uclamp();
+
 	for_each_possible_cpu(i) {
 		struct rq *rq;
 
@@ -6048,6 +6481,13 @@ void __init sched_init(void)
 		init_cfs_rq(&rq->cfs);
 		init_rt_rq(&rq->rt);
 		init_dl_rq(&rq->dl);
+#ifdef CONFIG_UCLAMP_TASK
+		{
+			enum uclamp_id clamp_id;
+			for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++)
+				uclamp_idle_reset(rq, clamp_id, uclamp_none(clamp_id));
+		}
+#endif
 #ifdef CONFIG_FAIR_GROUP_SCHED
 		root_task_group.shares = ROOT_TASK_GROUP_LOAD;
 		INIT_LIST_HEAD(&rq->leaf_cfs_rq_list);
@@ -6517,6 +6957,17 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 
 	if (parent)
 		sched_online_group(tg, parent);
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	{
+		enum uclamp_id clamp_id;
+		for (clamp_id = 0; clamp_id < UCLAMP_CNT; clamp_id++) {
+			unsigned int val = parent ? parent->uclamp[clamp_id].value
+						  : uclamp_none(clamp_id);
+			uclamp_se_set(&tg->uclamp_req[clamp_id], uclamp_none(clamp_id), false);
+			uclamp_se_set(&tg->uclamp[clamp_id], val, false);
+		}
+	}
+#endif
 	return 0;
 }
 
@@ -6888,6 +7339,155 @@ static u64 cpu_rt_period_read_uint(struct cgroup_subsys_state *css,
 }
 #endif /* CONFIG_RT_GROUP_SCHED */
 
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+static void cpu_uclamp_update_active_tasks(struct cgroup_subsys_state *css)
+{
+	struct css_task_iter it;
+	struct task_struct *p;
+
+	css_task_iter_start(css, 0, &it);
+	while ((p = css_task_iter_next(&it)))
+		uclamp_update_active(p);
+	css_task_iter_end(&it);
+}
+
+static void cpu_uclamp_update_tg(struct task_group *tg, enum uclamp_id clamp_id)
+{
+	struct cgroup_subsys_state *pos;
+	struct task_group *parent;
+
+	rcu_read_lock();
+	css_for_each_descendant_pre(pos, &tg->css) {
+		struct task_group *pos_tg = css_tg(pos);
+		unsigned int value;
+
+		parent = pos_tg->parent;
+		value = pos_tg->uclamp_req[clamp_id].value;
+		if (parent) {
+			unsigned int p_min = parent->uclamp[UCLAMP_MIN].value;
+			unsigned int p_max = parent->uclamp[UCLAMP_MAX].value;
+			if (clamp_id == UCLAMP_MIN) {
+				value = clamp_t(unsigned int, value, p_min, p_max);
+			} else {
+				value = min_t(unsigned int, value, p_max);
+			}
+		}
+		uclamp_se_set(&pos_tg->uclamp[clamp_id], value, false);
+
+		if (css_tryget_online(pos)) {
+			rcu_read_unlock();
+			cpu_uclamp_update_active_tasks(pos);
+			rcu_read_lock();
+			css_put(pos);
+		}
+	}
+	rcu_read_unlock();
+}
+
+static int cpu_uclamp_parse(const char *buf, unsigned int *value)
+{
+	char *s = strstrip((char *)buf);
+	unsigned long integer = 0, frac = 0;
+	char *dot;
+	int ret;
+
+	if (!strcmp(s, "max")) {
+		*value = SCHED_CAPACITY_SCALE;
+		return 0;
+	}
+
+	dot = strchr(s, '.');
+	if (dot) {
+		*dot++ = '\0';
+		if (strlen(dot) > 2)
+			dot[2] = '\0';
+		ret = kstrtoul(dot, 10, &frac);
+		if (ret)
+			return ret;
+		if (strlen(dot) == 1)
+			frac *= 10;
+	}
+
+	ret = kstrtoul(s, 10, &integer);
+	if (ret)
+		return ret;
+	if (integer > 100 || (integer == 100 && frac > 0))
+		return -ERANGE;
+
+	*value = DIV_ROUND_CLOSEST((integer * 100 + frac) * SCHED_CAPACITY_SCALE,
+				   10000);
+	return 0;
+}
+
+static int cpu_uclamp_show(struct seq_file *sf, enum uclamp_id clamp_id)
+{
+	struct task_group *tg = css_tg(seq_css(sf));
+	unsigned int val = tg->uclamp_req[clamp_id].value;
+	unsigned int pct_x100;
+
+	if (clamp_id == UCLAMP_MAX && val == SCHED_CAPACITY_SCALE) {
+		seq_puts(sf, "max\n");
+		return 0;
+	}
+
+	pct_x100 = DIV_ROUND_CLOSEST(val * 10000, SCHED_CAPACITY_SCALE);
+	seq_printf(sf, "%u.%02u\n", pct_x100 / 100, pct_x100 % 100);
+	return 0;
+}
+
+static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
+				size_t nbytes, loff_t off,
+				enum uclamp_id clamp_id)
+{
+	struct task_group *tg = css_tg(of_css(of));
+	unsigned int value;
+	int ret;
+
+	ret = cpu_uclamp_parse(buf, &value);
+	if (ret)
+		return ret;
+
+	mutex_lock(&uclamp_mutex);
+	if (clamp_id == UCLAMP_MIN && value > tg->uclamp_req[UCLAMP_MAX].value) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (clamp_id == UCLAMP_MAX && value < tg->uclamp_req[UCLAMP_MIN].value) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	uclamp_se_set(&tg->uclamp_req[clamp_id], value, true);
+	cpu_uclamp_update_tg(tg, clamp_id);
+	static_branch_enable(&sched_uclamp_used);
+out:
+	mutex_unlock(&uclamp_mutex);
+	return ret ? ret : nbytes;
+}
+
+static int cpu_uclamp_min_show(struct seq_file *sf, void *v)
+{
+	return cpu_uclamp_show(sf, UCLAMP_MIN);
+}
+
+static ssize_t cpu_uclamp_min_write(struct kernfs_open_file *of, char *buf,
+				    size_t nbytes, loff_t off)
+{
+	return cpu_uclamp_write(of, buf, nbytes, off, UCLAMP_MIN);
+}
+
+static int cpu_uclamp_max_show(struct seq_file *sf, void *v)
+{
+	return cpu_uclamp_show(sf, UCLAMP_MAX);
+}
+
+static ssize_t cpu_uclamp_max_write(struct kernfs_open_file *of, char *buf,
+				    size_t nbytes, loff_t off)
+{
+	return cpu_uclamp_write(of, buf, nbytes, off, UCLAMP_MAX);
+}
+#endif /* CONFIG_UCLAMP_TASK_GROUP */
+
 static struct cftype cpu_files[] = {
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	{
@@ -6922,6 +7522,20 @@ static struct cftype cpu_files[] = {
 		.name = "rt_period_us",
 		.read_u64 = cpu_rt_period_read_uint,
 		.write_u64 = cpu_rt_period_write_uint,
+	},
+#endif
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	{
+		.name = "uclamp.min",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cpu_uclamp_min_show,
+		.write = cpu_uclamp_min_write,
+	},
+	{
+		.name = "uclamp.max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cpu_uclamp_max_show,
+		.write = cpu_uclamp_max_write,
 	},
 #endif
 	{ }	/* Terminate */

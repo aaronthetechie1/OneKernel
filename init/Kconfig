@@ -827,6 +827,25 @@ menuconfig CGROUP_SCHED
 	  bandwidth allocation to such task groups. It uses cgroups to group
 	  tasks.
 
+config UCLAMP_TASK
+	bool "Util clamping for tasks"
+	depends on CPU_FREQ_GOV_SCHEDUTIL
+	help
+	  This feature enables the scheduler to track the clamped utilization
+	  of each CPU based on RUNNABLE tasks scheduled on that CPU.
+
+	  With this option, the user can specify the min and max CPU
+	  utilization allowed for a task via sched_setattr().
+
+config UCLAMP_BUCKETS_COUNT
+	int "Number of supported utilization clamping buckets"
+	range 5 20
+	default 20
+	depends on UCLAMP_TASK
+	help
+	  Defines the number of clamping buckets to use. The range of each
+	  bucket will be SCHED_CAPACITY_SCALE / UCLAMP_BUCKETS_COUNT.
+
 if CGROUP_SCHED
 config FAIR_GROUP_SCHED
 	bool "Group scheduling for SCHED_OTHER"
@@ -854,6 +873,16 @@ config RT_GROUP_SCHED
 	  schedule realtime tasks for non-root users until you allocate
 	  realtime bandwidth for them.
 	  See Documentation/scheduler/sched-rt-group.txt for more information.
+
+config UCLAMP_TASK_GROUP
+	bool "Utilization clamping for task groups"
+	depends on CGROUP_SCHED
+	depends on UCLAMP_TASK
+	default y
+	help
+	  This feature enables the scheduler to track the clamped utilization
+	  of each CPU based on RUNNABLE tasks scheduled on that CPU, and
+	  exposes cpu.uclamp.min and cpu.uclamp.max in the cpu cgroup.
 
 endif #CGROUP_SCHED
 

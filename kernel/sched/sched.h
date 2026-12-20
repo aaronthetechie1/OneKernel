@@ -371,6 +371,13 @@ struct task_group {
 	struct autogroup *autogroup;
 #endif
 
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	/* Requestless/default clamp values for this task group */
+	struct uclamp_se uclamp_req[UCLAMP_CNT];
+	/* Effective clamp values used for this task group */
+	struct uclamp_se uclamp[UCLAMP_CNT];
+#endif
+
 	struct cfs_bandwidth cfs_bandwidth;
 };
 
@@ -747,6 +754,57 @@ extern void rto_push_irq_work_func(struct irq_work *work);
 #endif
 #endif /* CONFIG_SMP */
 
+#ifdef CONFIG_UCLAMP_TASK
+/*
+ * Maximum number of utilization clamp buckets.
+ * Bucket 0..UCLAMP_BUCKETS-1 cover [0..SCHED_CAPACITY_SCALE].
+ */
+#define UCLAMP_BUCKETS CONFIG_UCLAMP_BUCKETS_COUNT
+#define UCLAMP_BUCKET_DELTA DIV_ROUND_UP(SCHED_CAPACITY_SCALE, UCLAMP_BUCKETS)
+
+struct uclamp_bucket {
+	unsigned long value : 11;
+	unsigned long tasks : 53;
+};
+
+struct uclamp_rq {
+	unsigned int value;
+	struct uclamp_bucket bucket[UCLAMP_BUCKETS];
+};
+
+DECLARE_STATIC_KEY_FALSE(sched_uclamp_used);
+
+static inline bool uclamp_is_used(void)
+{
+	return static_branch_unlikely(&sched_uclamp_used);
+}
+
+struct rq;
+extern unsigned long uclamp_eff_value(struct task_struct *p,
+				      enum uclamp_id clamp_id);
+extern unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,
+					 struct task_struct *p);
+#else /* CONFIG_UCLAMP_TASK */
+static inline bool uclamp_is_used(void)
+{
+	return false;
+}
+
+static inline unsigned long uclamp_eff_value(struct task_struct *p,
+					     enum uclamp_id clamp_id)
+{
+	return clamp_id == UCLAMP_MAX ? SCHED_CAPACITY_SCALE : 0;
+}
+
+struct rq;
+static inline unsigned long uclamp_rq_util_with(struct rq *rq,
+						unsigned long util,
+						struct task_struct *p)
+{
+	return util;
+}
+#endif /* CONFIG_UCLAMP_TASK */
+
 /*
  * This is the main, per-CPU runqueue data structure.
  *
@@ -787,6 +845,11 @@ struct rq {
 	struct cfs_rq cfs;
 	struct rt_rq rt;
 	struct dl_rq dl;
+
+#ifdef CONFIG_UCLAMP_TASK
+	/* Utilization clamp values based on CPU's RUNNABLE tasks */
+	struct uclamp_rq uclamp[UCLAMP_CNT] ____cacheline_aligned;
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	/* list of leaf cfs_rq on this cpu: */

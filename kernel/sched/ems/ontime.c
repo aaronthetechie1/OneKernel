@@ -123,12 +123,18 @@ static bool is_faster_than(int src, int dst, int sse)
 		return false;
 }
 
+static inline u32 ontime_task_runnable(struct task_struct *p)
+{
+	return max_t(u32, ml_task_runnable(p),
+		     uclamp_eff_value(p, UCLAMP_MIN));
+}
+
 static int
 ontime_select_fit_cpus(struct task_struct *p, struct cpumask *fit_cpus)
 {
 	struct ontime_cond *curr;
 	int src_cpu = task_cpu(p);
-	u32 runnable = ml_task_runnable(p);
+	u32 runnable = ontime_task_runnable(p);
 
 	curr = get_current_cond(src_cpu);
 	if (!curr)
@@ -287,7 +293,7 @@ ontime_pick_heavy_task(struct sched_entity *se, int *boost_migration)
 	}
 
 	if (schedtune_ontime_en(p)) {
-		runnable = ml_task_runnable(p);
+		runnable = ontime_task_runnable(p);
 		if (runnable >= get_upper_boundary(task_cpu(p), p)) {
 			heaviest_task = p;
 			max_ratio = runnable * 100 / get_cpu_max_capacity(task_cpu(p), p->sse);
@@ -313,7 +319,7 @@ ontime_pick_heavy_task(struct sched_entity *se, int *boost_migration)
 		if (!schedtune_ontime_en(p))
 			goto next_entity;
 
-		runnable = ml_task_runnable(p);
+		runnable = ontime_task_runnable(p);
 		if (runnable < get_upper_boundary(task_cpu(p), p))
 			goto next_entity;
 
@@ -437,7 +443,7 @@ out_unlock:
 /****************************************************************/
 int need_ontime_migration_trigger(int cpu, struct task_struct *p)
 {
-	if (ml_task_runnable(p) < get_upper_boundary(cpu, p))
+	if (ontime_task_runnable(p) < get_upper_boundary(cpu, p))
 		return 0;
 
 	return 1;

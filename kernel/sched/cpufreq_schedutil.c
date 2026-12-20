@@ -354,6 +354,7 @@ static void sugov_get_util(unsigned long *util, unsigned long *max, int cpu)
 #endif
 	*util = freqvar_boost_vector(cpu, *util);
 	*util = boosted_cpu_util(cpu);
+	*util = uclamp_rq_util_with(cpu_rq(cpu), *util, NULL);
 	*util = min(*util, max_cap);
 	*max = max_cap;
 
