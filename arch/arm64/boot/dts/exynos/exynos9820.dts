@@ -467,9 +467,9 @@
 				/* middle cores */
 				coregroup1 {
 					lower-boundary = <13>;
-					upper-boundary = <72>;
+					upper-boundary = <33>;
 					lower-boundary-s = <10>;
-					upper-boundary-s = <85>;
+					upper-boundary-s = <40>;
 					coverage-ratio = <80>;
 				};
 				/* big cores */
