@@ -476,6 +476,7 @@ static int exynos_cpufreq_target(struct cpufreq_policy *policy,
 static int __exynos_cpufreq_suspend(struct exynos_cpufreq_domain *domain)
 {
 	unsigned int freq;
+	int retries = 10;
 
 	if (!domain)
 		return -EINVAL;
@@ -491,10 +492,14 @@ static int __exynos_cpufreq_suspend(struct exynos_cpufreq_domain *domain)
 
 	/* To sync current freq with resume freq, check until they become same */
 	mutex_lock(&domain->lock);
-	while (domain->old > freq) {
+	while (domain->old > freq && retries-- > 0) {
+		int ret;
+
 		mutex_unlock(&domain->lock);
-		update_freq(domain, freq);
+		ret = update_freq(domain, freq);
 		mutex_lock(&domain->lock);
+		if (ret)
+			break;
 	}
 
 	/*
