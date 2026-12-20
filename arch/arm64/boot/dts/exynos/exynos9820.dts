@@ -5720,7 +5720,7 @@
 			polling-delay = <1000>;
 			thermal-sensors = <&tmuctrl_0>;
 			governor = "power_allocator";
-			sustainable-power = <3000>;
+			sustainable-power = <0>;
 			k_po = <0>;
 			k_pu = <0>;
 			k_i = <0>;
@@ -5734,12 +5734,12 @@
 					type = "active";
 				};
 				big_switch_on: big-switch-on {
-					temperature = <60000>; /* millicelsius */
+					temperature = <55000>; /* millicelsius */
 					hysteresis = <2000>; /* millicelsius */
 					type = "active";
 				};
 				big_control_temp: big-control-temp {
-					temperature = <86000>; /* millicelsius */
+					temperature = <83000>; /* millicelsius */
 					hysteresis = <5000>; /* millicelsius */
 					type = "passive";
 				};
@@ -5785,7 +5785,7 @@
 			polling-delay = <1000>;
 			thermal-sensors = <&tmuctrl_1>;
 			governor = "power_allocator";
-			sustainable-power = <2000>;
+			sustainable-power = <0>;
 			k_po = <0>;
 			k_pu = <0>;
 			k_i = <0>;
@@ -5799,12 +5799,12 @@
 					type = "active";
 				};
 				mid_switch_on: mid-switch-on {
-					temperature = <60000>; /* millicelsius */
+					temperature = <55000>; /* millicelsius */
 					hysteresis = <2000>; /* millicelsius */
 					type = "active";
 				};
 				mid_control_temp: mid-control-temp {
-					temperature = <86000>; /* millicelsius */
+					temperature = <83000>; /* millicelsius */
 					hysteresis = <5000>; /* millicelsius */
 					type = "passive";
 				};
